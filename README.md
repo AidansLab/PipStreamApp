@@ -36,7 +36,7 @@ connection from Espruino in short sessions and receives the stream straight
 from the USB hardware (around 900 KB/s, against about 200 KB/s for Espruino
 packets). Its C source is in the holotape's
 [storage/PIPDEC.c](https://github.com/CodyTolene/pip-boy-3000-holotapes/blob/main/holotapes/PipStream/storage/PIPDEC.c).
-It needs PipStream 1.1 or later on the Pip-Boy; older versions get the
+It needs PipStream 2.0 or later on the Pip-Boy; older versions get the
 row-based method.
 
 See the holotape's

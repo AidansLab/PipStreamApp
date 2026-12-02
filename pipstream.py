@@ -74,7 +74,7 @@ DEVICE_APP = DEVICE_DIR + "/APP.JS"
 DEVICE_DEC = DEVICE_DIR + "/PIPDEC.BIN"
 
 # Output geometry (W, H, scale, X, Y): the full 480x320 screen. Smaller,
-# upscaled sizes were dropped in 1.1: with the compressed stream they were
+# upscaled sizes were dropped in 2.0: with the compressed stream they were
 # no faster, and the scaled ones drew slowly.
 GEOM = (480, 320, 1, 0, 0)
 
@@ -515,7 +515,7 @@ class Device:
                     "Compressed stream.")
             raise DeviceError(
                 "The compressed stream needs %s on the Pip-Boy, and it could "
-                "not be loaded.\nReinstall the holotape (1.1 or later), or "
+                "not be loaded.\nReinstall the holotape (2.0 or later), or "
                 "untick Compressed stream." % DEVICE_DEC)
         self.turbo = turbo
         self.credit = False
