@@ -12,12 +12,22 @@ Requirements: Python 3 on Windows with pyserial, numpy and Pillow
     pip install pyserial numpy pillow
 
 How it works:
-    Each frame is captured, scaled to the chosen output size, adjusted,
-    dithered to 4 grey levels and packed as 2bpp (the native format of the
-    Pip-Boy screen buffer). Bands of rows are sent over the USB console as
+    Each frame is captured, scaled to 480x320, adjusted, dithered to 4 grey
+    levels and packed as 2bpp (the native format of the Pip-Boy screen
+    buffer).
+
+    With "Compressed stream" on, each frame is encoded against the previous
+    one (skip unchanged bytes, run-length encode the rest). With "Turbo USB"
+    the holotape's native code (PIPDEC.BIN) receives it straight from the
+    USB hardware in short sessions; without, it goes as raw-binary Espruino
+    EVAL packets calling Pip.CURRENT.d(). Either way the native decoder
+    draws it straight to the LCD. Its source is the holotape's
+    storage/PIPDEC.c.
+
+    Otherwise bands of rows are sent over the USB console as
     Pip.CURRENT.b(row, atob('...')) calls; with "send only changed rows"
     on, rows identical to the previous frame are skipped entirely.
-    The device acks every line, and at most N lines are in flight.
+    Every line or packet is acked, and at most N are in flight.
 
 Close the Espruino Web IDE / pip-boy.com tab first: only one program can
 hold the serial port.
@@ -28,11 +38,11 @@ import ctypes
 import ctypes.wintypes as W
 import os
 import re
+import struct
 import sys
 import threading
 import time
 import tkinter as tk
-from fractions import Fraction
 from tkinter import filedialog, messagebox, ttk
 
 try:
@@ -61,35 +71,16 @@ DIST_DIR = os.path.abspath(os.path.join(
     "holotapes", "PipStream", "storage"))
 DEVICE_DIR = "HOLO/PIPSTREAM"
 DEVICE_APP = DEVICE_DIR + "/APP.JS"
+DEVICE_DEC = DEVICE_DIR + "/PIPDEC.BIN"
 
-# Output geometries: label -> (W, H, scale, X, Y). Every option fills the
-# screen. 480x320 goes straight into the screen buffer; the 2x/3x sizes use
-# Pip.blitImage (fast, whole-number scales only); the in-between sizes use
-# h.drawImage with a fractional scale (native but per-pixel, ~0.2s/frame).
-GEOMS = {
-    "480x320 full screen (1x)": (480, 320, 1, 0, 0),
-    "400x266 scaled x1.2 (drawImage)": (400, 266, 1.2, 0, 0),
-    "360x240 scaled x1.33 (drawImage)": (360, 240, 4 / 3, 0, 0),
-    "320x213 scaled x1.5 (drawImage)": (320, 213, 1.5, 0, 0),
-    "240x160 doubled (2x)": (240, 160, 2, 0, 0),
-    "160x106 tripled (3x)": (160, 106, 3, 0, 1),
-}
-
-
-def row_step(scale):
-    """Smallest source-row step that lands on a whole screen row
-    (5 for x1.2, 3 for x4/3, 2 for x1.5, 1 for whole numbers)."""
-    return Fraction(scale).limit_denominator(10).denominator
-
-
-def draws_into_buffer(geom):
-    """True when the device draws into h and flips (vs blitImage to LCD)."""
-    w, h, s, x, y = geom
-    return (w == 480 and s == 1) or s % 1 != 0
+# Output geometry (W, H, scale, X, Y): the full 480x320 screen. Smaller,
+# upscaled sizes were dropped in 1.1: with the compressed stream they were
+# no faster, and the scaled ones drew slowly.
+GEOM = (480, 320, 1, 0, 0)
 
 
 FITS = ["Letterbox", "Crop to fill", "Stretch"]
-DITHERS = ["Bayer 4x4", "Bayer 8x8", "Bayer 2x2", "Floyd-Steinberg", "None"]
+DITHERS = ["Bayer 2x2", "Bayer 4x4", "Bayer 8x8", "Floyd-Steinberg", "None"]
 LINE_SIZES = ["6144", "4608", "3072", "1536"]
 
 # Preview colours for the 4 levels (approximate Pip-Boy green).
@@ -237,11 +228,8 @@ def pack(levels):
     return (l[..., 0] << 6) | (l[..., 1] << 4) | (l[..., 2] << 2) | l[..., 3]
 
 
-def make_bands(changed, gap, max_rows, step=1):
-    """Row ranges [(start, end_inclusive)] covering every changed row.
-
-    Bands start on multiples of `step` and span whole steps (except at the
-    bottom), so fractionally scaled bands meet on whole screen rows."""
+def make_bands(changed, gap, max_rows):
+    """Row ranges [(start, end_inclusive)] covering every changed row."""
     rows = np.flatnonzero(changed)
     out = []
     if rows.size:
@@ -254,22 +242,157 @@ def make_bands(changed, gap, max_rows, step=1):
                 out.append((start, last))
                 start = last = r
         out.append((start, last))
-    if step > 1:
-        n = len(changed)
-        aligned = []
-        for a, b in out:
-            a, b = a // step * step, min(n - 1, (b // step + 1) * step - 1)
-            if aligned and a <= aligned[-1][1] + 1:
-                aligned[-1] = (aligned[-1][0], max(aligned[-1][1], b))
-            else:
-                aligned.append((a, b))
-        out = aligned
     split = []
     for a, b in out:
         while a <= b:
             split.append((a, min(b, a + max_rows - 1)))
             a += max_rows
     return split
+
+
+# --------------------------------------------------------------------------
+# Compressed stream (decoded by PIPDEC.BIN on the Pip-Boy, straight to LCD)
+# --------------------------------------------------------------------------
+# Byte ops over the packed frame, in raster order:
+#   0x00-0x3F literal n=op+1 bytes follow     0x40-0x7F repeat n=(op&63)+3
+#   0x80-0xBF skip n=(op&63)+1                0xC0-0xFF skip n=((op&63)<<8|next)+1
+# A packet is a 2-byte little-endian frame offset followed by whole ops, so
+# every packet decodes on its own. Packets travel as Espruino EVAL packets
+# carrying Pip.CURRENT.d("<raw bytes>"), with only \ " \n \r \0 escaped.
+
+# Escaped size of each byte value inside a JS string literal.
+ESC_LEN = np.ones(256, np.int64)
+ESC_LEN[[0x5C, 0x22, 0x0A, 0x0D]] = 2
+ESC_LEN[0] = 4
+PKT_PREFIX = b'Pip.CURRENT.d("'
+PKT_SUFFIX = b'")'
+PKT_MAX = 0x1FFF  # Espruino packet length limit
+
+
+def js_escape(data):
+    return (data.replace(b"\\", b"\\\\").replace(b'"', b'\\"')
+            .replace(b"\n", b"\\n").replace(b"\r", b"\\r")
+            .replace(b"\x00", b"\\x00"))
+
+
+def skip_ops(n):
+    out = bytearray()
+    while n > 0:
+        m = min(n, 16384)
+        if m <= 64:
+            out.append(0x80 | (m - 1))
+        else:
+            out += bytes((0xC0 | ((m - 1) >> 8), (m - 1) & 255))
+        n -= m
+    return bytes(out)
+
+
+def encode_packets(cur, prev, limit):
+    """Encodes frame `cur` (flat uint8 array) against `prev` (None for a key
+    frame) into packet payloads whose escaped size is at most `limit`.
+    Returns (payloads, bytes_drawn)."""
+    n = cur.size
+    changed = np.ones(n, bool) if prev is None else cur != prev
+    if not changed.any():
+        return [], 0
+    # Unchanged runs shorter than 3 bytes cost more to skip than to resend,
+    # unless they run to the end of the frame.
+    same = (~changed).astype(np.int8)
+    e = np.flatnonzero(np.diff(np.concatenate(([0], same, [0]))))
+    us, ue = e[0::2], e[1::2]
+    short = (ue - us < 3) & (ue < n)
+    if short.any():
+        d = np.zeros(n + 1, np.int64)
+        np.add.at(d, us[short], 1)
+        np.add.at(d, ue[short], -1)
+        changed |= np.cumsum(d[:n]) > 0
+    e = np.flatnonzero(np.diff(np.concatenate(([0], changed.astype(np.int8), [0]))))
+    seg_s, seg_e = e[0::2], e[1::2]
+    # Boundaries of runs of equal bytes, for repeat ops.
+    runb = np.flatnonzero(cur[1:] != cur[:-1]) + 1
+    cs = np.concatenate(([0], np.cumsum(ESC_LEN[cur])))
+    buf = cur.tobytes()
+
+    packets = []
+    pkt = None
+    pos = esc = 0
+
+    def add(at, op, cover, op_esc):
+        nonlocal pkt, pos, esc
+        if pkt is not None:
+            gap = skip_ops(at - pos) if at > pos else b""
+            gap_esc = int(ESC_LEN[np.frombuffer(gap, np.uint8)].sum()) if gap else 0
+            if esc + gap_esc + op_esc <= limit:
+                pkt += gap
+                pkt += op
+                esc += gap_esc + op_esc
+                pos = at + cover
+                return
+            packets.append(bytes(pkt))
+        hdr = bytes((at & 255, at >> 8))
+        pkt = bytearray(hdr)
+        pkt += op
+        esc = int(ESC_LEN[hdr[0]] + ESC_LEN[hdr[1]]) + op_esc
+        pos = at + cover
+
+    def literal(a, b):
+        while a < b:
+            m = min(64, b - a)
+            add(a, bytes((m - 1,)) + buf[a:a + m], m,
+                int(ESC_LEN[m - 1] + cs[a + m] - cs[a]))
+            a += m
+
+    drawn = 0
+    for a, b in zip(seg_s.tolist(), seg_e.tolist()):
+        drawn += b - a
+        lo, hi = np.searchsorted(runb, [a, b], side="right")
+        starts = [a] + runb[lo:hi].tolist()
+        ends = starts[1:] + [b]
+        lit = a
+        for s, t in zip(starts, ends):
+            L = t - s
+            if L < 3:
+                continue
+            literal(lit, s)
+            v = buf[s]
+            while L >= 3:
+                m = min(66, L)
+                if L - m in (1, 2) and m > 3:
+                    m = L - 3 if L - 3 >= 3 else m  # keep the remainder >= 3
+                op = bytes((0x40 | (m - 3), v))
+                add(s, op, m, int(ESC_LEN[op[0]] + ESC_LEN[v]))
+                s += m
+                L -= m
+            lit = s  # 0..2 leftover bytes join the next literal
+        literal(lit, b)
+    if pkt is not None:
+        packets.append(bytes(pkt))
+    return packets, drawn
+
+
+# Turbo transport: the holotape's native code takes the USB data endpoint
+# from Espruino for short sessions (~900 KB/s instead of ~200 KB/s). The
+# Pip-Boy sends TURBO_CREDIT when it can take one message, TURBO_END when a
+# session is over. The PC answers every credit with exactly one message (a
+# frame, TURBO_NONE or TURBO_QUIT) and sends nothing without a credit, so a
+# session never ends with a frame on its way.
+TURBO_CREDIT = 0xA5
+TURBO_END = 0xA6
+TURBO_QUIT = b"Q\0\0\0\0\0"
+TURBO_NONE = b"N\0\0\0\0\0"
+TURBO_IDLE_ANSWER = 0.05   # s a credit is held before answering "nothing new"
+
+
+def turbo_message(cur, prev):
+    """One turbo message for frame `cur` (flat uint8 array) against `prev`
+    (None for a key frame): 'F', 0, offset (u16 LE), length (u16 LE), then
+    the stream. Returns (message, bytes_drawn); message is b"" if nothing
+    changed."""
+    pk, drawn = encode_packets(cur, prev, 1 << 30)
+    if not pk:
+        return b"", 0
+    p = pk[0]
+    return b"F\0" + p[:2] + struct.pack("<H", len(p) - 2) + p[2:], drawn
 
 
 # --------------------------------------------------------------------------
@@ -285,9 +408,20 @@ class Device:
         self.inflight = 0
         self.window = 2
         self.junk = b""
+        self.rx = bytearray()
+        self.pkt_bad = 0       # packets the device NAKed or could not draw
+        self.has_d = False     # holotape supports the compressed stream
+        self.has_tb = False    # ... and turbo sessions
+        self.turbo = False     # streaming in turbo mode now
+        self.credit = False    # holding a turbo credit (must answer it)
+        self.credit_t = 0.0    # when it arrived
         time.sleep(0.2)
-        self.ser.write(b"\x03")  # clear any half-typed console line
-        time.sleep(0.3)
+        # Clears any half-typed console line. If the Pip-Boy is still running
+        # turbo sessions from an earlier connection, the session takes this
+        # byte as a bad header, ends turbo (TURBO ERR -6) and swallows the
+        # rest for 0.1 s, so wait a little longer than that.
+        self.ser.write(b"\x03")
+        time.sleep(0.5)
         self.ser.reset_input_buffer()
 
     def close(self):
@@ -329,6 +463,8 @@ class Device:
         if self.ask("typeof Pip.CURRENT.cfg", "CFG") != "function":
             return ("The PipStream on the Pip-Boy is an older build.\n"
                     "Update it from pip-boy.com, then reopen it.")
+        self.has_d = self.ask("typeof Pip.CURRENT.d", "D") == "function"
+        self.has_tb = self.ask("!!Pip.CURRENT.tb", "TB") == "true"
         return None
 
     def install(self, path):
@@ -342,26 +478,154 @@ class Device:
         if size != str(len(code)):
             raise DeviceError("Upload failed: device has %s bytes, expected %d"
                               % (size, len(code)))
-        return len(code)
+        # The native decoder sits next to the script (PIPDEC.bin in the repo).
+        folder = os.path.dirname(path)
+        dec = next((os.path.join(folder, f) for f in os.listdir(folder)
+                    if f.upper() == "PIPDEC.BIN"), None)
+        if dec:
+            with open(dec, "rb") as fh:
+                bin_ = fh.read()
+            self.js("fs.writeFileSync('%s',atob('%s'))"
+                    % (DEVICE_DEC, base64.b64encode(bin_).decode()))
+            size = self.ask("fs.statSync('%s').size" % DEVICE_DEC, "SIZE", 10)
+            if size != str(len(bin_)):
+                raise DeviceError("Decoder upload failed: device has %s bytes, "
+                                  "expected %d" % (size, len(bin_)))
+        return len(code), bool(dec)
 
-    def start(self, geom, defer):
+    def start(self, geom, defer, compressed=False, turbo=False):
         w, h, s, x, y = geom
+        self.turbo_stop()
         self.inflight = 0
+        self.rx.clear()
+        self.pkt_bad = 0
         self.ser.reset_input_buffer()
-        self.js("Pip.CURRENT.cfg({W:%d,H:%d,S:%r,X:%d,Y:%d,D:%d})"
-                % (w, h, float(s), x, y, 1 if defer else 0))
-        m, buf = self.read_until(r"READY\r?\n", 5)
+        self.js("Pip.CURRENT.cfg({W:%d,H:%d,S:%r,X:%d,Y:%d,D:%d,C:%d,T:%d})"
+                % (w, h, float(s), x, y, 1 if defer else 0,
+                   1 if compressed else 0, 1 if turbo else 0))
+        m, buf = self.read_until(r"(READY|NODEC ?(\w*))\r?\n", 5)
         if not m:
             raise DeviceError("Pip-Boy did not start streaming:\n%s"
                               % buf.decode("latin1")[-300:])
-        self.inflight -= buf[m.end():].count(b"K")
+        if m.group(1).startswith(b"NODEC"):
+            if m.group(2) == b"FLAT":
+                raise DeviceError(
+                    "The Pip-Boy could not set up the decoder's memory "
+                    "(NODEC FLAT).\nUpdate the holotape, or untick "
+                    "Compressed stream.")
+            raise DeviceError(
+                "The compressed stream needs %s on the Pip-Boy, and it could "
+                "not be loaded.\nReinstall the holotape (1.1 or later), or "
+                "untick Compressed stream." % DEVICE_DEC)
+        self.turbo = turbo
+        self.credit = False
+        if turbo:
+            self.rx = bytearray(buf[m.end():])  # may already hold a credit
+        else:
+            self.inflight -= buf[m.end():].count(b"K")
+
+    # --- turbo transport --------------------------------------------------
+    def _turbo_pump(self, timeout):
+        """Reads what the Pip-Boy sent, waiting up to `timeout` s for a
+        credit. Returns True while a credit is held. Raises on a TURBO ERR
+        line."""
+        deadline = time.time() + timeout
+        waiting = self.ser.in_waiting
+        if waiting:
+            self.rx += self.ser.read(waiting)   # whatever already arrived
+        while True:
+            i = self.rx.find(bytes((TURBO_CREDIT,)))
+            if i >= 0:
+                text = bytes(self.rx[:i])
+                del self.rx[:i + 1]
+                self._turbo_check(text)
+                self.credit = True
+                self.credit_t = time.time()
+            if self.credit or time.time() >= deadline:
+                text = bytes(self.rx).replace(bytes((TURBO_END,)), b"")
+                self._turbo_check(text)
+                self.rx = bytearray(text[-300:])
+                return self.credit
+            chunk = self.ser.read(self.ser.in_waiting or 1)
+            if chunk:
+                self.rx += chunk
+
+    def _turbo_answer(self, msg):
+        self.credit = False
+        self.ser.write(msg)
+
+    def _turbo_check(self, text):
+        m = re.search(rb"TURBO ERR (-?\d+)|Uncaught[^\r\n]*", text)
+        if m:
+            self.turbo = False
+            raise DeviceError("The Pip-Boy's turbo USB session failed (%s).\n"
+                              "Untick Turbo USB to use packets instead."
+                              % m.group(0).decode("latin1"))
+
+    def turbo_send(self, msg):
+        """Sends one frame message as the answer to the next credit.
+        Returns the bytes sent."""
+        if not self.credit and not self._turbo_pump(3):
+            raise DeviceError("The Pip-Boy stopped answering (turbo).\n"
+                              + bytes(self.rx).decode("latin1")[-200:])
+        self._turbo_answer(msg)
+        return len(msg)
+
+    def turbo_idle(self):
+        """With no new frame to send: answer a credit held for a while with
+        TURBO_NONE, so the Pip-Boy's session can end cleanly on time."""
+        if (self._turbo_pump(0)
+                and time.time() - self.credit_t >= TURBO_IDLE_ANSWER):
+            self._turbo_answer(TURBO_NONE)
+
+    def turbo_stop(self):
+        """Ends turbo mode cleanly: answer the next credit with quit and
+        wait for the Pip-Boy to print TURBO OFF."""
+        if not self.turbo:
+            return
+        self.turbo = False
+        try:
+            if self.credit or self._turbo_pump(2):
+                self._turbo_answer(TURBO_QUIT)
+                self.read_until(r"TURBO OFF", 2)
+        except DeviceError:
+            pass
+        self.credit = False
+        self.rx.clear()
 
     def _read_acks(self, block):
+        """Counts acks: 'K' for console lines; ACK/NAK plus a RESPONSE
+        packet for EVAL packets (DLE SOH len_hi len_lo data)."""
         chunk = self.ser.read(self.ser.in_waiting or (1 if block else 0))
         if not chunk:
             return False
-        self.inflight -= chunk.count(b"K")
-        other = chunk.replace(b"K", b"")
+        b = self.rx
+        b += chunk
+        other = bytearray()
+        i = 0
+        while i < len(b):
+            c = b[i]
+            if c == 16:
+                if i + 4 > len(b):
+                    break
+                if b[i + 1] == 1:
+                    ln = ((b[i + 2] << 8) | b[i + 3]) & 0x1FFF
+                    if i + 4 + ln > len(b):
+                        break
+                    if bytes(b[i + 4:i + 4 + ln]).strip() != b"0":
+                        self.pkt_bad += 1
+                    i += 4 + ln
+                    continue
+            if c == 0x4B or c == 6:      # 'K' or ACK
+                self.inflight -= 1
+            elif c == 21:                # NAK
+                self.inflight -= 1
+                self.pkt_bad += 1
+            else:
+                other.append(c)
+            i += 1
+        del b[:i]
+        other = bytes(other)
         if other.strip():
             self.junk = (self.junk + other)[-600:]
             if re.search(rb"Uncaught|Error|NOMEM|Interrupted", self.junk):
@@ -380,6 +644,14 @@ class Device:
         self.inflight += 1
         self._read_acks(False)
 
+    def packet(self, payload):
+        """Sends one compressed-stream packet as an Espruino EVAL packet.
+        Returns the bytes put on the wire."""
+        body = PKT_PREFIX + js_escape(payload) + PKT_SUFFIX
+        frame = b"\x10\x01" + struct.pack(">H", 0x2000 | len(body)) + body
+        self.send(frame)
+        return len(frame)
+
     def band(self, y, data):
         self.send(b"\x10Pip.CURRENT.b(%d,atob('%s'))\n"
                   % (y, base64.b64encode(data)))
@@ -392,9 +664,11 @@ class Device:
         while self.inflight > 0 and time.time() < deadline:
             self._read_acks(True)
         self.inflight = 0
+        self.rx.clear()
 
     def stop(self):
         try:
+            self.turbo_stop()
             self.drain(2)
             self.js("Pip.CURRENT.stop()")
             self.read_until(r"STOPPED", 2)
@@ -414,38 +688,45 @@ class Streamer(threading.Thread):
         self.on_error = on_error
         self.running = True
         self.preview = None       # (levels, geom), read by the GUI
+        # Newest captured frame waiting to be sent: (packed, settings,
+        # capture ms, process ms). The capture thread overwrites it, so a
+        # slow link skips frames instead of falling behind.
+        self.latest = None
+        self.cond = threading.Condition()
+        self.captured = []        # capture times, for the captured-fps stat
 
     def run(self):
+        cap = threading.Thread(target=self.guard, args=(self.capture_loop,),
+                               daemon=True)
+        cap.start()
         try:
-            self.loop()
-        except DeviceError as e:
-            self.on_error(str(e))
-        except Exception as e:  # keep the GUI alive, show the problem
-            self.on_error("%s: %s" % (type(e).__name__, e))
+            self.guard(self.loop)
         finally:
+            self.running = False
+            with self.cond:
+                self.cond.notify_all()
             self.dev.stop()
 
-    def loop(self):
-        cur_cfg = None
-        prev = None
-        last_key = 0.0
-        hist = []          # (time, payload bytes, wire bytes, rows, captured)
+    def guard(self, fn):
+        try:
+            fn()
+        except DeviceError as e:
+            self.running = False
+            self.on_error(str(e))
+        except Exception as e:  # keep the GUI alive, show the problem
+            self.running = False
+            self.on_error("%s: %s" % (type(e).__name__, e))
+
+    def capture_loop(self):
+        """Captures and dithers frames while the main loop is sending, so
+        the USB link is not idle during capture."""
         while self.running:
             s = dict(self.settings)
             src = s["source"]
             if src is None:
                 time.sleep(0.2)
                 continue
-            geom = GEOMS[s["geom"]]
-            w, h = geom[0], geom[1]
-            cfg = (geom, s["defer"] and draws_into_buffer(geom))
-            self.dev.window = s["window"]
-            if cfg != cur_cfg:
-                self.dev.drain()
-                self.dev.start(geom, cfg[1])
-                cur_cfg = cfg
-                prev = None
-
+            geom = GEOM
             t0 = time.perf_counter()
             img = capture(src, s["direct"])
             if img is None:
@@ -454,57 +735,129 @@ class Streamer(threading.Thread):
                 time.sleep(0.5)
                 continue
             t1 = time.perf_counter()
-            levels = process(img, w, h, s)
+            levels = process(img, geom[0], geom[1], s)
             packed = pack(levels)
             self.preview = (levels, geom)
             t2 = time.perf_counter()
+            with self.cond:
+                self.latest = (packed, s, (t1 - t0) * 1000, (t2 - t1) * 1000)
+                self.captured.append(time.time())
+                self.cond.notify()
+            if s["maxfps"]:
+                spare = 1.0 / s["maxfps"] - (time.perf_counter() - t0)
+                if spare > 0:
+                    time.sleep(spare)
 
+    def loop(self):
+        cur_cfg = None
+        prev = None
+        last_key = 0.0
+        resends = 0        # frames resent in full after a failed packet
+        hist = []          # (time, payload bytes, wire bytes, rows, height)
+        while self.running:
+            with self.cond:
+                if self.latest is None:
+                    self.cond.wait(0.02)
+                item = self.latest
+                self.latest = None
+            if not self.running:
+                break
+            if item is None:
+                # No new frame yet: in turbo, a held credit still needs an
+                # answer so the Pip-Boy's session can end on time.
+                if cur_cfg and cur_cfg[3]:
+                    self.dev.turbo_idle()
+                continue
+            packed, s, cap_ms, proc_ms = item
+            geom = GEOM
+            w, h = geom[0], geom[1]
+            comp = s["compress"] and self.dev.has_d
+            turbo = comp and s["turbo"] and self.dev.has_tb
+            cfg = (geom, s["defer"] and not comp, comp, turbo)
+            self.dev.window = s["window"]
+            if cfg != cur_cfg:
+                self.dev.drain()
+                self.dev.start(geom, cfg[1], comp, turbo)
+                cur_cfg = cfg
+                prev = None
+
+            t2 = time.perf_counter()
             now = time.time()
             key = (prev is None or not s["delta"]
                    or (s["keyframe"] and now - last_key >= s["keyframe"]))
             if key:
-                changed = np.ones(h, dtype=bool)
                 last_key = now
-            else:
-                changed = np.any(packed != prev, axis=1)
             row_bytes = w // 4
-            step = row_step(geom[2])
-            max_rows = max(step, int(s["line"]) // row_bytes // step * step)
-            bands = make_bands(changed, s["gap"], max_rows, step)
             payload = wire = rows = 0
-            for a, b in bands:
-                data = packed[a:b + 1].tobytes()
-                self.dev.band(a, data)
-                payload += len(data)
-                wire += 26 + len(str(a)) + (len(data) + 2) // 3 * 4
-                rows += b - a + 1
-            if bands and cfg[1]:
-                self.dev.end_frame()
+            if turbo:
+                msg, drawn = turbo_message(
+                    packed.reshape(-1), None if key else prev.reshape(-1))
+                bands = [msg] if msg else []
+                if msg:
+                    wire += self.dev.turbo_send(msg)
+                    payload += len(msg)
+                else:
+                    self.dev.turbo_idle()
+                rows = drawn / row_bytes
+            elif comp:
+                # A packet the Pip-Boy could not draw leaves the screen out
+                # of step with `prev`: resend everything.
+                if self.dev.pkt_bad:
+                    self.dev.pkt_bad = 0
+                    key = True
+                    resends += 1
+                bands, drawn = encode_packets(
+                    packed.reshape(-1), None if key else prev.reshape(-1),
+                    PKT_MAX - len(PKT_PREFIX) - len(PKT_SUFFIX))
+                for p in bands:
+                    wire += self.dev.packet(p)
+                    payload += len(p)
+                rows = drawn / row_bytes
+            else:
+                if key:
+                    changed = np.ones(h, dtype=bool)
+                else:
+                    changed = np.any(packed != prev, axis=1)
+                max_rows = max(1, int(s["line"]) // row_bytes)
+                bands = make_bands(changed, s["gap"], max_rows)
+                for a, b in bands:
+                    data = packed[a:b + 1].tobytes()
+                    self.dev.band(a, data)
+                    payload += len(data)
+                    wire += 26 + len(str(a)) + (len(data) + 2) // 3 * 4
+                    rows += b - a + 1
+                if bands and cfg[1]:
+                    self.dev.end_frame()
             prev = packed
             t3 = time.perf_counter()
 
             hist.append((now, payload, wire, rows, h))
             while hist and now - hist[0][0] > 2.0:
                 hist.pop(0)
+            with self.cond:
+                while self.captured and now - self.captured[0] > 2.0:
+                    self.captured.pop(0)
+                ncap = len(self.captured)
             span = max(now - hist[0][0], 1e-3) if len(hist) > 1 else 1.0
-            n = len(hist)
+            # Only frames that changed the picture count: an unchanged
+            # frame costs nothing to "send".
+            sent = [x for x in hist[1:] if x[1]]
             self.on_stats({
-                "fps": (n - 1) / span if n > 1 else 0.0,
+                "fps": len(sent) / span if len(hist) > 1 else 0.0,
+                "cap_fps": ncap / 2.0,
                 "kbs": sum(x[1] for x in hist) / span / 1024,
                 "wire": sum(x[2] for x in hist) / span / 1024,
                 "rows": 100.0 * sum(x[3] for x in hist) / max(1, sum(x[4] for x in hist)),
                 "frame_kb": payload / 1024,
                 "bands": len(bands),
-                "cap_ms": (t1 - t0) * 1000,
-                "proc_ms": (t2 - t1) * 1000,
+                "comp": comp,
+                "turbo": turbo,
+                "resends": resends,
+                "cap_ms": cap_ms,
+                "proc_ms": proc_ms,
                 "send_ms": (t3 - t2) * 1000,
                 "key": key,
             })
-
-            if s["maxfps"]:
-                spare = 1.0 / s["maxfps"] - (time.perf_counter() - t0)
-                if spare > 0:
-                    time.sleep(spare)
 
 
 # --------------------------------------------------------------------------
@@ -539,9 +892,23 @@ class App:
         self.stats_var = tk.StringVar(value="Not connected.")
         ttk.Label(left, textvariable=self.stats_var, justify="left",
                   font=("Consolas", 10)).pack(anchor="w", pady=(8, 0))
+        # Under the preview so it is always on screen.
+        self.go_btn = ttk.Button(left, text="Start streaming",
+                                 command=self.toggle_stream, state="disabled")
+        self.go_btn.pack(fill="x", pady=(8, 0))
+
+        # Settings in tabs, so the window stays short enough for the screen.
+        tabs = ttk.Notebook(right)
+        tabs.pack(fill="both", expand=True)
+        tab_stream = ttk.Frame(tabs, padding=6)
+        tab_image = ttk.Frame(tabs, padding=6)
+        tab_debug = ttk.Frame(tabs, padding=6)
+        tabs.add(tab_stream, text="Stream")
+        tabs.add(tab_image, text="Image")
+        tabs.add(tab_debug, text="Debug")
 
         # Device
-        dev = ttk.LabelFrame(right, text="Device", padding=6)
+        dev = ttk.LabelFrame(tab_stream, text="Device", padding=6)
         dev.pack(fill="x")
         self.port_var = tk.StringVar()
         self.port_box = ttk.Combobox(dev, textvariable=self.port_var,
@@ -558,7 +925,7 @@ class App:
             row=2, column=0, columnspan=3, sticky="w", pady=(4, 0))
 
         # Source
-        srcf = ttk.LabelFrame(right, text="Source", padding=6)
+        srcf = ttk.LabelFrame(tab_stream, text="Source", padding=6)
         srcf.pack(fill="x", pady=(8, 0))
         self.src_var = tk.StringVar()
         self.src_box = ttk.Combobox(srcf, textvariable=self.src_var,
@@ -574,16 +941,25 @@ class App:
             row=2, column=0, columnspan=2, sticky="w", pady=(4, 0))
 
         # Output
-        outf = ttk.LabelFrame(right, text="Output", padding=6)
+        outf = ttk.LabelFrame(tab_stream, text="Output", padding=6)
         outf.pack(fill="x", pady=(8, 0))
-        self.geom_var = tk.StringVar(value=list(GEOMS)[0])
         self.fit_var = tk.StringVar(value=FITS[0])
-        self.combo(outf, 0, "Resolution", self.geom_var, list(GEOMS), 34)
+        ttk.Label(outf, text="Resolution").grid(row=0, column=0, sticky="w")
+        ttk.Label(outf, text="480x320 (full screen)").grid(
+            row=0, column=1, sticky="w")
         self.combo(outf, 1, "Fit", self.fit_var, FITS, 34)
+        self.compress_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(outf, text="Compressed stream (fastest)",
+                        variable=self.compress_var, command=self.sync).grid(
+            row=2, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        self.turbo_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(outf, text="Turbo USB (native receive, with compressed)",
+                        variable=self.turbo_var, command=self.sync).grid(
+            row=3, column=0, columnspan=2, sticky="w")
 
         # Image
-        imgf = ttk.LabelFrame(right, text="Image", padding=6)
-        imgf.pack(fill="x", pady=(8, 0))
+        imgf = ttk.LabelFrame(tab_image, text="Image", padding=6)
+        imgf.pack(fill="x")
         self.dither_var = tk.StringVar(value=DITHERS[0])
         self.combo(imgf, 0, "Dither", self.dither_var, DITHERS, 24)
         self.bright_var = tk.DoubleVar(value=0.0)
@@ -599,32 +975,45 @@ class App:
             row=4, column=1, sticky="e")
 
         # Debug
-        dbg = ttk.LabelFrame(right, text="Debug", padding=6)
-        dbg.pack(fill="x", pady=(8, 0))
+        dbg = ttk.LabelFrame(tab_debug, text="Debug", padding=6)
+        dbg.pack(fill="x")
+        # Each setting is followed by a short note on what it does. "Row
+        # mode" is streaming with Compressed stream off.
         self.delta_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(dbg, text="Send only changed rows",
+        ttk.Checkbutton(dbg, text="Send only changes",
                         variable=self.delta_var, command=self.sync).grid(
             row=0, column=0, columnspan=2, sticky="w")
+        self.note(dbg, 1, "Skip what is the same as the last frame. Off resends "
+                  "the whole picture every frame (slow; for testing).")
         self.defer_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(dbg, text="Flip once per frame (no tearing; not 2x/3x)",
+        ttk.Checkbutton(dbg, text="Flip once per frame",
                         variable=self.defer_var, command=self.sync).grid(
-            row=1, column=0, columnspan=2, sticky="w")
+            row=2, column=0, columnspan=2, sticky="w")
+        self.note(dbg, 3, "Row mode only: show each frame all at once (no "
+                  "tearing) instead of band by band (less delay).")
         self.gap_var = tk.IntVar(value=2)
         self.key_var = tk.IntVar(value=10)
         self.window_var = tk.IntVar(value=2)
-        self.fps_var = tk.IntVar(value=15)
-        self.spin(dbg, 2, "Merge row gaps up to", self.gap_var, 0, 40)
-        self.spin(dbg, 3, "Full refresh every (s, 0 = off)", self.key_var, 0, 120)
-        self.spin(dbg, 4, "Lines in flight", self.window_var, 1, 4)
-        self.spin(dbg, 5, "Max fps (0 = unlimited)", self.fps_var, 0, 30)
+        self.fps_var = tk.IntVar(value=30)
+        self.spin(dbg, 4, "Merge row gaps up to", self.gap_var, 0, 40)
+        self.note(dbg, 5, "Row mode only: changed rows this close together "
+                  "are sent as one band (fewer, larger sends).")
+        self.spin(dbg, 6, "Full refresh every (s, 0 = off)", self.key_var, 0, 120)
+        self.note(dbg, 7, "Resend the whole picture this often, to clear any "
+                  "leftover glitches on the Pip-Boy.")
+        self.spin(dbg, 8, "Lines in flight", self.window_var, 1, 4)
+        self.note(dbg, 9, "Not used by Turbo USB: how many sends can wait for "
+                  "the Pip-Boy's reply at once. More is faster but uses its "
+                  "memory.")
+        self.spin(dbg, 10, "Max capture fps (0 = unlimited)", self.fps_var, 0, 60)
+        self.note(dbg, 11, "Caps how often the screen is captured, to save PC "
+                  "CPU. Frames the Pip-Boy cannot take in time are skipped.")
         self.line_var = tk.StringVar(value=LINE_SIZES[0])
-        self.combo(dbg, 6, "Max bytes per line", self.line_var, LINE_SIZES, 8)
+        self.combo(dbg, 12, "Max bytes per line", self.line_var, LINE_SIZES, 8)
+        self.note(dbg, 13, "Row mode only: largest single send. Lower it if "
+                  "the Pip-Boy reports low memory.")
 
-        self.go_btn = ttk.Button(right, text="Start streaming",
-                                 command=self.toggle_stream, state="disabled")
-        self.go_btn.pack(fill="x", pady=(10, 0))
-
-        for v in (self.geom_var, self.fit_var, self.dither_var, self.line_var):
+        for v in (self.fit_var, self.dither_var, self.line_var):
             v.trace_add("write", lambda *a: self.sync())
         for v in (self.bright_var, self.contrast_var, self.gamma_var,
                   self.gap_var, self.key_var, self.window_var, self.fps_var):
@@ -646,6 +1035,12 @@ class App:
         ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w")
         ttk.Scale(parent, variable=var, from_=lo, to=hi, length=180).grid(
             row=row, column=1, sticky="e")
+
+    def note(self, parent, row, text):
+        """A short grey explanation under a setting."""
+        ttk.Label(parent, text=text, foreground="#666", font=("Segoe UI", 8),
+                  wraplength=360, justify="left").grid(
+            row=row, column=0, columnspan=2, sticky="w", pady=(0, 6))
 
     def spin(self, parent, row, label, var, lo, hi):
         ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w")
@@ -670,7 +1065,6 @@ class App:
         self.settings.update({
             "source": self.sources[idx] if 0 <= idx < len(self.sources) else None,
             "direct": self.direct_var.get(),
-            "geom": self.geom_var.get(),
             "fit": self.fit_var.get(),
             "dither": self.dither_var.get(),
             "brightness": num(self.bright_var, 0.0),
@@ -678,11 +1072,13 @@ class App:
             "gamma": max(0.1, num(self.gamma_var, 1.0)),
             "invert": self.invert_var.get(),
             "delta": self.delta_var.get(),
+            "compress": self.compress_var.get(),
+            "turbo": self.turbo_var.get(),
             "defer": self.defer_var.get(),
             "gap": max(0, num(self.gap_var, 2)),
             "keyframe": max(0, num(self.key_var, 10)),
             "window": min(4, max(1, num(self.window_var, 2))),
-            "maxfps": max(0, num(self.fps_var, 15)),
+            "maxfps": max(0, num(self.fps_var, 30)),
             "line": self.line_var.get(),
         })
 
@@ -715,7 +1111,11 @@ class App:
             self.dev_status.set(problem)
             self.go_btn.config(state="disabled")
         else:
-            self.dev_status.set("Connected to PipStream on %s" % port)
+            self.dev_status.set(
+                "Connected to PipStream on %s" % port + (
+                    "" if self.dev.has_tb else
+                    "\n(older holotape: no turbo USB; update it)" if self.dev.has_d
+                    else "\n(older holotape: no compressed stream; update it)"))
             self.go_btn.config(state="normal")
             self.stats_var.set("Ready.")
 
@@ -741,10 +1141,14 @@ class App:
         try:
             if temp:
                 self.dev = Device(self.port_var.get())
-            size = self.dev.install(path)
+            size, dec = self.dev.install(path)
             messagebox.showinfo(
-                "PipStream", "Installed %s (%d bytes).\nOpen (or reopen) "
-                "PIPSTREAM on the Pip-Boy, then Connect." % (DEVICE_APP, size))
+                "PipStream", "Installed %s (%d bytes)%s.\nOpen (or reopen) "
+                "PIPSTREAM on the Pip-Boy, then Connect." % (
+                    DEVICE_APP, size,
+                    " and %s" % DEVICE_DEC if dec else
+                    ".\nNo PIPDEC.BIN next to it, so the compressed stream "
+                    "will not be available"))
         except (OSError, serial.SerialException, DeviceError) as e:
             messagebox.showerror("PipStream", str(e))
         finally:
@@ -793,24 +1197,24 @@ class App:
                 self.stats_var.set(st["msg"])
             else:
                 self.stats_var.set(
-                    "%5.1f fps   %5.1f KB/s data  (%5.1f KB/s on USB)\n"
-                    "rows sent %5.1f%%   last frame %5.1f KB in %d band(s)%s\n"
-                    "capture %4.0f ms   process %4.0f ms   send %4.0f ms" % (
-                        st["fps"], st["kbs"], st["wire"], st["rows"],
+                    "%5.1f fps updated (%4.1f captured)   %5.1f KB/s data  "
+                    "(%5.1f KB/s on USB)\n"
+                    "%s %5.1f%%   last frame %5.1f KB in %d %s%s\n"
+                    "capture %4.0f ms   process %4.0f ms   send %4.0f ms%s" % (
+                        st["fps"], st["cap_fps"], st["kbs"], st["wire"],
+                        "changed" if st["comp"] else "rows sent", st["rows"],
                         st["frame_kb"], st["bands"],
+                        "turbo message(s)" if st["turbo"] else
+                        "packet(s)" if st["comp"] else "band(s)",
                         "  [full refresh]" if st["key"] else "",
-                        st["cap_ms"], st["proc_ms"], st["send_ms"]))
+                        st["cap_ms"], st["proc_ms"], st["send_ms"],
+                        "\nfailed packets (frame resent): %d" % st["resends"]
+                        if st["comp"] else ""))
         if self.streamer and self.streamer.preview is not None:
             levels, (w, h, s, x, y) = self.streamer.preview
             im = Image.frombytes("P", (w, h), levels.tobytes())
             im.putpalette(PREVIEW_PALETTE + [0] * (252 * 3))
-            if s != 1:
-                im = im.resize((min(480, round(w * s)), min(320, round(h * s))),
-                               Image.Resampling.NEAREST)
-            screen = Image.new("P", (480, 320), 0)
-            screen.putpalette(PREVIEW_PALETTE + [0] * (252 * 3))
-            screen.paste(im, (x, y))
-            self.preview_img = ImageTk.PhotoImage(screen.convert("RGB"))
+            self.preview_img = ImageTk.PhotoImage(im.convert("RGB"))
             self.canvas.itemconfig(self.canvas_img, image=self.preview_img)
         self.root.after(100, self.tick)
 
