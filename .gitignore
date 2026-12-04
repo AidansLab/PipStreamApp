@@ -1,2 +1,7 @@
 __pycache__/
 *.pyc
+# build_exe.bat output
+build/
+dist/
+PipStream.spec
+logs/
