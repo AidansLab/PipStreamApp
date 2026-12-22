@@ -13,35 +13,41 @@ The Pip-Boy side is the PipStream holotape, installed from
 
 Runs on **Windows**, **macOS** and **Linux** (X11 and Wayland sessions).
 
-On Windows, download `PipStream.exe` from the
-[Releases](https://github.com/AidansLab/PipStreamApp/releases) page and run it;
-nothing else needs installing.
+Get the file for your system from the
+[Releases](https://github.com/AidansLab/PipStreamApp/releases) page. Python
+doesn't need to be installed. Linux with Wayland also needs GStreamer, which
+most desktops already have (see [Linux](#linux)).
 
-To run from source instead (any platform), install
-[Python 3](https://www.python.org/downloads/) and the packages in
-`requirements.txt`, then run `python pipstream.py` (`python3` on macOS and
-Linux):
+| System               | File                            | To run it                        |
+| -------------------- | ------------------------------- | -------------------------------- |
+| Windows              | `PipStream.exe`                 | Open it                          |
+| macOS, Apple Silicon | `PipStream-macos-arm64.zip`     | Unzip, then open `PipStream.app` |
+| macOS, Intel         | `PipStream-macos-x86_64.zip`    | Unzip, then open `PipStream.app` |
+| Linux, 64-bit PC     | `PipStream-linux-x86_64.tar.gz` | See [Linux](#linux)              |
 
-```sh
-pip install -r requirements.txt
-```
-
-`requirements.txt` picks the right capture packages for each system. On
-Windows, `fastcap.py` (fast screen capture) sits next to `pipstream.py`;
-without it, or without the `dxcam` package, the app falls back to the slower
-GDI capture.
+The macOS version is experimental: it hasn't been tested much with a real
+Pip-Boy yet.
 
 ### macOS
 
-- Use Python from [python.org](https://www.python.org/downloads/), which
-  includes Tk. With Homebrew's Python, also run `brew install python-tk`.
+- The app isn't signed, so the first time, right-click it and choose **Open**. If
+  macOS still blocks it, click **Open Anyway** in **System Settings > Privacy &
+  Security**.
 - PipStream needs the **Screen Recording** permission for the app that runs it
-  (Terminal, iTerm, or `PipStream.app`). macOS asks the first time; if not, turn
-  it on in **System Settings > Privacy & Security > Screen Recording**, then
-  restart PipStream. Without it, captures show only the desktop background.
+  (`PipStream.app`, or your terminal when running from source). macOS asks the
+  first time; if not, turn it on in **System Settings > Privacy & Security >
+  Screen Recording**, then restart PipStream. Without it, captures show only the
+  desktop background.
 - The Pip-Boy's port is named like `/dev/cu.usbmodem…`.
 
 ### Linux
+
+- Extract the download and run it:
+
+  ```sh
+  tar -xzf PipStream-linux-x86_64.tar.gz
+  ./PipStream
+  ```
 
 - **Wayland** (the default on most current desktops) uses the desktop's own
   screen sharing, as OBS and browsers do. The **Source** list offers **Screen**
@@ -58,9 +64,6 @@ GDI capture.
   ```
 
 - **X11** sessions list screens and windows directly, like Windows.
-- Install Tk for Python if your distribution splits it out, e.g.
-  `sudo apt install python3-tk` (Debian/Ubuntu) or `sudo dnf install python3-tkinter`
-  (Fedora).
 - Your user needs access to serial ports: add it to the `dialout` group
   (`uucp` on Arch-based systems such as CachyOS, Manjaro and EndeavourOS), then
   log out and back in:
@@ -81,6 +84,26 @@ GDI capture.
   echo 'ATTRS{idVendor}=="0483", ENV{ID_MM_DEVICE_IGNORE}="1"' | sudo tee /etc/udev/rules.d/99-pipboy.rules
   sudo udevadm control --reload-rules
   ```
+
+### Running from source
+
+Install [Python 3](https://www.python.org/downloads/) and the packages in
+`requirements.txt`, which picks the right ones for each system, then run
+`pipstream.py` (use `python3` on macOS and Linux):
+
+```sh
+pip install -r requirements.txt
+python pipstream.py
+```
+
+- **Windows**: `fastcap.py` (fast screen capture) sits next to `pipstream.py`;
+  without it, or without the `dxcam` package, the app falls back to the slower
+  GDI capture.
+- **macOS**: Python from python.org includes Tk. With Homebrew's Python, also run
+  `brew install python-tk`.
+- **Linux**: install Tk if your distribution splits it out, e.g.
+  `sudo apt install python3-tk` (Debian/Ubuntu) or
+  `sudo dnf install python3-tkinter` (Fedora).
 
 ## Usage
 
@@ -162,6 +185,10 @@ build_exe.bat        # Windows: dist\PipStream.exe
 ./build.sh           # macOS: dist/PipStream.app, Linux: dist/PipStream
 ```
 
-Each is a single app with Python and every package inside it. Attach them to a
-GitHub release to publish them. The macOS app is unsigned: the first time,
-right-click it and choose **Open**.
+Each is a single app with Python and every package inside it. The macOS builds
+are also made on GitHub at every push to the app's code (Actions tab, under
+Artifacts).
+
+To publish, attach `PipStream.exe`, the Linux binary packed as a `.tar.gz` (so it
+stays executable) and the macOS zips to a GitHub release. GitHub wraps each macOS
+artifact in a second zip: attach the inner one, without unpacking it.
