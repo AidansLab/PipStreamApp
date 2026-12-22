@@ -62,11 +62,15 @@ GDI capture.
   `sudo apt install python3-tk` (Debian/Ubuntu) or `sudo dnf install python3-tkinter`
   (Fedora).
 - Your user needs access to serial ports: add it to the `dialout` group
-  (`uucp` on Arch), then log out and back in:
+  (`uucp` on Arch-based systems such as CachyOS, Manjaro and EndeavourOS), then
+  log out and back in:
 
   ```sh
-  sudo usermod -aG dialout $USER
+  sudo usermod -aG dialout $USER     # or: uucp
   ```
+
+  If it can't open the port, PipStream says which group owns it and copies the
+  right command to the clipboard.
 
 - The Pip-Boy's port is named like `/dev/ttyACM0`.
 - If the connection is unreliable just after plugging in, ModemManager may be
@@ -134,6 +138,9 @@ for every setting and what to expect for speed.
 
 - **Use a USB port on the back of the PC.** Front-panel ports, monitor ports,
   docks and hubs can cut the speed by 10% or more.
+- PipStream measures the USB port while streaming (with Turbo USB) and shows the
+  result under **Device**. 800 KB/s or more is normal; if the port is slow, it
+  says so once and suggests what to try.
 - Fast capture works with Windows HDR on; there's no need to turn HDR off.
 - For video or camera footage in colour, try a **Colour tolerance** of about 16
   (Image tab): noticeably less data with little visible difference.

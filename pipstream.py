@@ -337,10 +337,24 @@ TURBO_QUIT = b"Q\0\0\0\0\0"
 TURBO_NONE = b"N\0\0\0\0\0"
 TURBO_IDLE_ANSWER = 0.05   # s a credit is held before answering "nothing new"
 # Turbo session length asked of the Pip-Boy (PipStream 2.1+; older ones use
-# 300). Between sessions the Pip-Boy runs Espruino for ~30-50 ms (buttons,
-# watchdog, USB console), so longer sessions lose less time. Keep it well
-# under ~1 s, when Espruino's idle USB console would start to complain.
-TURBO_SESSION_MS = 500
+# 300). Espruino gets no USB or event time during a session, and long ones
+# end in TURBO ERR -6: measured on firmware 2v29.421 with full-colour
+# frames, 900 ms failed within seconds, 500 ms within a minute, 200 and
+# 100 ms not at all. Sessions run back to back, so short ones cost little.
+TURBO_SESSION_MS = 200
+# Longest turbo message. A session can only end between messages, so a long
+# one on a slow link would stretch it: a whole RGB565 frame is up to 310 KB,
+# 1.2 s at 255 KB/s. Bigger frames go as several messages, each a band of
+# rows.
+TURBO_MSG_MAX = 32768
+# Judging the USB port by the speed turbo messages really get (see
+# Device.link_speed). Windows PCs measured 900-1050 KB/s in every mode; a
+# slow Linux link 255. Short messages are mostly overhead, so not counted.
+LINK_MIN_BYTES = 8192
+LINK_SAMPLES = 20       # messages needed for a verdict
+LINK_GOOD = 800         # KB/s
+LINK_SLOW = 500         # KB/s; below this, warn
+LINK_STARVED = 0.55     # ... if the Pip-Boy waited for data this much
 
 
 def _chunks(pos, length, size_of, count):
@@ -831,6 +845,43 @@ def turbo_q565_message(cur, prev):
     return turbo_header(b"R", off, len(stream)) + stream, drawn
 
 
+def turbo_messages(encode, cur, prev, row):
+    """Frame `cur` (flat, `row` units a row) against `prev` as a list of
+    messages of at most about TURBO_MSG_MAX bytes, made by `encode`
+    (turbo_message or turbo_q565_message). Usually one; a frame that could
+    need more is cut into bands of whole rows. Returns (messages, drawn)."""
+    n, size = cur.size, cur.itemsize
+    changed = n if prev is None else int(np.count_nonzero(cur != prev))
+    if changed * size <= TURBO_MSG_MAX * 9 // 10:
+        msg, drawn = encode(cur, prev)
+        return ([msg] if msg else []), drawn
+    # Plain literals cost 1 byte per 64 units on top of the units themselves.
+    rows = max(1, TURBO_MSG_MAX * 64 // ((64 * size + 1) * row))
+    out, total = [], 0
+    for a in range(0, n, rows * row):
+        b = min(n, a + rows * row)
+        msg, drawn = encode(cur[a:b], None if prev is None else prev[a:b])
+        if msg:
+            # The band's own offset becomes one in the whole frame.
+            hi, off, _ = struct.unpack("<BHH", msg[1:6])
+            out.append(turbo_header(msg[:1], (off | (hi & 15) << 16) + a,
+                                    len(msg) - 6) + msg[6:])
+            total += drawn
+    return out, total
+
+
+def merge_timing(row):
+    """A turbo_send `done` callback for each message of a frame that adds
+    their timing up in the log's `row`."""
+    def done(t):
+        if "write_ms" in row:
+            for k in ("write_ms", "wait_ms", "idle_ms"):
+                t[k] = round(row[k] + t[k], 1)
+            t["turn_ms"] = row["turn_ms"]
+        row.update(t)
+    return done
+
+
 # --------------------------------------------------------------------------
 # Full colour (turbo only): the LCD's own RGB565, sent as a compressed
 # pixel stream ('R') or as 2x2 vector quantisation ('V').
@@ -937,6 +988,10 @@ class Device:
         # start ms) per session, PipStream 2.1+.
         self.ps_log = collections.deque(maxlen=20000)
         self.ps_buf = b""
+        # Speed of recent big messages (KB/s), and the one in progress as
+        # (start, bytes): see link_speed().
+        self.rates = collections.deque(maxlen=60)
+        self.rate_msg = None
         time.sleep(0.2)
         # Clears any half-typed console line. If the Pip-Boy is still running
         # turbo sessions from an earlier connection, the session takes this
@@ -1054,6 +1109,7 @@ class Device:
             self.tx_quit = False
             self.tx_err = None
             self.sent_pc = None
+            self.rate_msg = None
             self.creds.clear()
             self.rx_text = bytearray()
             self.rx_run = True
@@ -1135,7 +1191,30 @@ class Device:
 
     def _turbo_answer(self, msg):
         self.credit = False
+        # The credit being answered came when the message before it had been
+        # received and drawn. (write() returning says less: Linux buffers.)
+        if self.rate_msg:
+            t, n = self.rate_msg
+            if self.credit_pc > t:
+                self.rates.append(n / 1024.0 / (self.credit_pc - t))
+        self.rate_msg = ((time.perf_counter(), len(msg))
+                         if len(msg) >= LINK_MIN_BYTES else None)
         self.ser.write(msg)
+
+    def link_speed(self):
+        """(KB/s, starved) for the USB link in turbo, or None until enough
+        big messages were sent. KB/s is the upper quartile, so pauses between
+        sessions don't count against the port. `starved` is the share of its
+        session time the Pip-Boy spent waiting for data in the middle of a
+        frame: high means the link is the limit, low that the Pip-Boy is
+        (busy drawing). None if the holotape doesn't report it."""
+        r = sorted(self.rates)
+        if len(r) < LINK_SAMPLES:
+            return None
+        ps = [x for x in list(self.ps_log)[-40:] if x[5] > 0 and x[6] > 0]
+        length = sum(x[5] for x in ps)
+        return (r[len(r) * 3 // 4],
+                sum(x[4] for x in ps) / length if length else None)
 
     def _turbo_check(self, text):
         m = re.search(rb"TURBO ERR (-?\d+)|Uncaught[^\r\n]*", text)
@@ -1511,7 +1590,7 @@ class Streamer(threading.Thread):
             row_bytes = w if bpp == 16 else w * bpp // 8   # units per row
             payload = wire = rows = 0
             row = {} if self.log is not None else None
-            done = row.update if row is not None else None
+            done = merge_timing(row) if row is not None else None
             te0 = time.perf_counter()
             enc_ms = 0.0
             if turbo and bpp != 2 and not key and s["tolerance"]:
@@ -1525,16 +1604,18 @@ class Streamer(threading.Thread):
                     packed, None if key else prev, coder, vq == 2)
                 if msg:
                     self.preview = (rgb565_to_rgb(shown).astype(np.uint8), geom)
+                bands = [msg] if msg else []
             elif turbo:
-                msg, drawn = (turbo_q565_message if rq else turbo_message)(
-                    packed.reshape(-1), None if key else prev.reshape(-1))
+                bands, drawn = turbo_messages(
+                    turbo_q565_message if rq else turbo_message,
+                    packed.reshape(-1), None if key else prev.reshape(-1),
+                    row_bytes)
             if turbo:
                 enc_ms = (time.perf_counter() - te0) * 1000
-                bands = [msg] if msg else []
-                if msg:
+                for msg in bands:
                     wire += self.dev.turbo_send(msg, done)
                     payload += len(msg)
-                else:
+                if not bands:
                     self.dev.turbo_idle()
                 rows = drawn / row_bytes
             elif comp:
@@ -1805,6 +1886,9 @@ class App:
         ttk.Button(dev, text="Install holotape", command=self.install).grid(
             row=1, column=0, columnspan=3, sticky="ew", pady=(4, 0))
         self.dev_status = tk.StringVar(value="Disconnected")
+        self.conn_text = ""         # dev_status without the port's speed
+        self.port_info = None       # usb_port_info() of the connected port
+        self.warned_ports = set()   # ports already warned about as slow
         ttk.Label(dev, textvariable=self.dev_status, wraplength=300).grid(
             row=2, column=0, columnspan=3, sticky="w", pady=(4, 0))
 
@@ -2002,6 +2086,16 @@ class App:
         if best or (names and not self.port_var.get()):
             self.port_var.set(best or names[0])
 
+    def port_error(self, port, e):
+        """Shows why the port could not be used; on Linux/macOS, if the user
+        lacks access to it, also which group grants it and the command,
+        which is copied to the clipboard."""
+        hint, cmd = port_access_hint(port)
+        if cmd:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(cmd)
+        messagebox.showerror("PipStream", str(e) + hint)
+
     def toggle_connect(self):
         if self.dev:
             self.disconnect()
@@ -2015,18 +2109,22 @@ class App:
             problem = self.dev.check()
         except (serial.SerialException, DeviceError) as e:
             self.disconnect()
-            messagebox.showerror("PipStream", str(e))
+            self.port_error(port, e)
             return
         self.conn_btn.config(text="Disconnect")
         if problem:
             self.dev_status.set(problem)
             self.go_btn.config(state="disabled")
         else:
-            self.dev_status.set(
+            self.port_info = usb_port_info(port)
+            self.conn_text = (
                 "Connected to PipStream on %s" % port + (
+                    ", USB bus %d" % self.port_info["bus"]
+                    if self.port_info["bus"] else "") + (
                     "" if self.dev.has_tb else
                     "\n(older holotape: no turbo USB; update it)" if self.dev.has_d
                     else "\n(older holotape: no compressed stream; update it)"))
+            self.dev_status.set(self.conn_text)
             self.go_btn.config(state="normal")
             self.stats_var.set(self.pad_stats("Ready."))
 
@@ -2061,7 +2159,7 @@ class App:
                     ".\nNo PIPDEC.BIN next to it, so the compressed stream "
                     "will not be available"))
         except (OSError, serial.SerialException, DeviceError) as e:
-            messagebox.showerror("PipStream", str(e))
+            self.port_error(self.port_var.get(), e)
         finally:
             self.disconnect()
 
@@ -2157,7 +2255,25 @@ class App:
         messagebox.showerror("PipStream", msg)
 
     # --- periodic GUI update ----------------------------------------------
+    def check_port(self):
+        """Shows how fast the USB port turned out to be next to the
+        connection status, and warns once about a slow one."""
+        speed = self.dev.link_speed() if self.dev and self.streamer else None
+        if not speed:
+            return
+        level, line, advice = port_report(speed, self.port_info)
+        text = self.conn_text + "\n" + line
+        if self.dev_status.get() != text:
+            self.dev_status.set(text)
+        key = self.port_info["location"] or self.port_var.get()
+        if level == "slow" and key not in self.warned_ports:
+            self.warned_ports.add(key)
+            # After this tick, so the preview keeps updating behind it.
+            self.root.after(1, lambda: messagebox.showwarning(
+                "PipStream: slow USB port", advice))
+
     def tick(self):
+        self.check_port()
         st = self.stats
         if self.streamer and st:
             if "msg" in st:
@@ -2212,6 +2328,108 @@ class App:
     def on_close(self):
         self.disconnect()
         self.root.destroy()
+
+
+def usb_port_info(port):
+    """What the system says about where the Pip-Boy is plugged in:
+    location ("6-1", or "1-4.2" behind a hub; None if unknown), hubs in
+    between, and on Linux its USB bus and the buses of other controllers
+    with nothing plugged in ([] elsewhere)."""
+    info = {"location": None, "hubs": 0, "bus": None, "free": []}
+    loc = next((p.location for p in serial.tools.list_ports.comports()
+                if p.device == port), None)
+    if not loc:
+        return info
+    loc = loc.split(":")[0]                 # drop the interface number
+    info["location"], info["hubs"] = loc, loc.count(".")
+    if sys.platform.startswith("linux"):
+        try:
+            info["bus"] = int(loc.split("-")[0])
+            info["free"] = free_usb_buses(info["bus"])
+        except (OSError, ValueError):
+            pass
+    return info
+
+
+def free_usb_buses(bus, root="/sys/bus/usb/devices"):
+    """Buses (the USB 2 side, which the Pip-Boy uses) of USB controllers
+    other than `bus`'s that have nothing plugged in."""
+    names = os.listdir(root)
+    ctrl = lambda n: os.path.dirname(os.path.realpath(os.path.join(root, "usb%d" % n)))
+    free = []
+    for name in names:
+        if not re.fullmatch(r"usb\d+", name):
+            continue
+        n = int(name[3:])
+        with open(os.path.join(root, name, "speed")) as fh:
+            usb2 = fh.read().strip() == "480"
+        if (usb2 and ctrl(n) != ctrl(bus)
+                and not any(x.startswith("%d-" % n) and ":" not in x for x in names)):
+            free.append(n)
+    return sorted(free)
+
+
+def port_report(speed, info):
+    """(level, status line, warning text) for a link_speed() result and
+    usb_port_info(): level is 'good', 'fair' or 'slow'."""
+    kbs, starved = speed
+    where = " (bus %d)" % info["bus"] if info["bus"] else ""
+    if kbs >= LINK_GOOD:
+        return "good", "USB port%s: good, %.0f KB/s" % (where, kbs), ""
+    if kbs >= LINK_SLOW:
+        return "fair", ("USB port%s: OK, %.0f KB/s. Another port may be "
+                        "faster." % (where, kbs)), ""
+    if starved is None or starved < LINK_STARVED:
+        # Slow, but not (or not known to be) for lack of data.
+        return "fair", "USB: %.0f KB/s" % kbs, ""
+    tips = []
+    if info["hubs"]:
+        tips.append("It is connected through a USB hub, dock or monitor (some "
+                    "PC ports also have one built in). Try a port directly on "
+                    "the computer.")
+    if info["free"]:
+        tips.append("It is on USB bus %d. This computer has other USB "
+                    "controllers with nothing plugged in (bus %s). Try other "
+                    "ports until the bus number shown under Device changes."
+                    % (info["bus"], ", ".join(map(str, info["free"]))))
+    tips.append("Try the other ports on the computer, both USB 2 and USB 3; "
+                "they can belong to different USB controllers.")
+    return "slow", "USB port%s: slow, %.0f KB/s" % (where, kbs), (
+        "This USB port is slow for the Pip-Boy: %.0f KB/s, where %d or more is "
+        "normal. The Pip-Boy spends most of its time waiting for data, so the "
+        "frame rate will be low.\n\n%s\n\nStop streaming before you unplug it, "
+        "then connect again. The speed is shown under Device while streaming."
+        % (kbs, LINK_GOOD, "\n\n".join(tips)))
+
+
+def port_access_hint(port):
+    """(text, command) to add to an error when the user can't open the serial
+    port on Linux or macOS: the group that owns it (dialout on Debian, Ubuntu
+    and Fedora, uucp on Arch-based systems such as CachyOS) and how to join
+    it. ('', '') when that is not the problem."""
+    if IS_WIN or not port.startswith("/dev/"):
+        return "", ""
+    try:
+        import grp
+        import getpass
+        if os.access(port, os.R_OK | os.W_OK):
+            return "", ""
+        g = grp.getgrgid(os.stat(port).st_gid)
+        user = getpass.getuser()
+    except (ImportError, OSError, KeyError):
+        return "", ""
+    if g.gr_name == "root":
+        return ("\n\nYour user can't open %s, and only root can. Check the "
+                "port, or your system's udev rules." % port), ""
+    if user in g.gr_mem:
+        # Added already (e.g. with usermod), but this login predates it.
+        return ("\n\nYou're in the '%s' group, which can use %s, but this "
+                "login session started before you were added. Log out and "
+                "back in (or restart), then try again." % (g.gr_name, port)), ""
+    cmd = "sudo usermod -aG %s $USER" % g.gr_name
+    return ("\n\nYour user can't open %s: it belongs to the '%s' group. Add "
+            "yourself to it with this command (copied to the clipboard), "
+            "then log out and back in:\n\n    %s" % (port, g.gr_name, cmd)), cmd
 
 
 def set_icon(root):
