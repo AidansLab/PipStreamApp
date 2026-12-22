@@ -11,19 +11,72 @@ The Pip-Boy side is the PipStream holotape, installed from
 
 ## Download
 
-Windows only. Download `PipStream.exe` from the
+Runs on **Windows**, **macOS** and **Linux** (X11 and Wayland sessions).
+
+On Windows, download `PipStream.exe` from the
 [Releases](https://github.com/AidansLab/PipStreamApp/releases) page and run it;
 nothing else needs installing.
 
-To run from source instead, install [Python 3](https://www.python.org/downloads/)
-and the packages in `requirements.txt`, then run `python pipstream.py`:
+To run from source instead (any platform), install
+[Python 3](https://www.python.org/downloads/) and the packages in
+`requirements.txt`, then run `python pipstream.py` (`python3` on macOS and
+Linux):
 
 ```sh
 pip install -r requirements.txt
 ```
 
-`fastcap.py` (fast screen capture) sits next to `pipstream.py`; without it, or
-without the `dxcam` package, the app falls back to the slower GDI capture.
+`requirements.txt` picks the right capture packages for each system. On
+Windows, `fastcap.py` (fast screen capture) sits next to `pipstream.py`;
+without it, or without the `dxcam` package, the app falls back to the slower
+GDI capture.
+
+### macOS
+
+- Use Python from [python.org](https://www.python.org/downloads/), which
+  includes Tk. With Homebrew's Python, also run `brew install python-tk`.
+- PipStream needs the **Screen Recording** permission for the app that runs it
+  (Terminal, iTerm, or `PipStream.app`). macOS asks the first time; if not, turn
+  it on in **System Settings > Privacy & Security > Screen Recording**, then
+  restart PipStream. Without it, captures show only the desktop background.
+- The Pip-Boy's port is named like `/dev/cu.usbmodem…`.
+
+### Linux
+
+- **Wayland** (the default on most current desktops) uses the desktop's own
+  screen sharing, as OBS and browsers do. The **Source** list offers **Screen**
+  or **Window**; when streaming starts, the desktop asks which one to share
+  (GNOME, KDE and Hyprland can share single windows; Sway only whole screens).
+  Most desktops remember the choice, so it is only asked once. It needs
+  GStreamer with its PipeWire plugin, which most desktops already have; the app
+  says if it's missing:
+
+  ```sh
+  sudo apt install gstreamer1.0-tools gstreamer1.0-pipewire          # Debian/Ubuntu
+  sudo dnf install gstreamer1-plugins-base-tools gstreamer1-plugin-pipewire  # Fedora
+  sudo pacman -S gstreamer gst-plugin-pipewire                       # Arch
+  ```
+
+- **X11** sessions list screens and windows directly, like Windows.
+- Install Tk for Python if your distribution splits it out, e.g.
+  `sudo apt install python3-tk` (Debian/Ubuntu) or `sudo dnf install python3-tkinter`
+  (Fedora).
+- Your user needs access to serial ports: add it to the `dialout` group
+  (`uucp` on Arch), then log out and back in:
+
+  ```sh
+  sudo usermod -aG dialout $USER
+  ```
+
+- The Pip-Boy's port is named like `/dev/ttyACM0`.
+- If the connection is unreliable just after plugging in, ModemManager may be
+  probing the port. Tell it to leave STMicroelectronics devices alone with a
+  udev rule, then replug:
+
+  ```sh
+  echo 'ATTRS{idVendor}=="0483", ENV{ID_MM_DEVICE_IGNORE}="1"' | sudo tee /etc/udev/rules.d/99-pipboy.rules
+  sudo udevadm control --reload-rules
+  ```
 
 ## Usage
 
@@ -32,7 +85,7 @@ without the `dxcam` package, the app falls back to the slower GDI capture.
 2. Close any Pip-Boy.com, Espruino Web IDE, or TWC upgrade page tabs connected to the Pip-Boy.
    Only one program can use the USB connection at a time.
 3. Open PIPSTREAM on the Pip-Boy. It shows `WAITING FOR PC`.
-4. Run `PipStream.exe` (or `python pipstream.py`).
+4. Run PipStream (`PipStream.exe`, `PipStream.app`, or `python pipstream.py`).
 5. Pick the Pip-Boy's port under **Device** and click **Connect**.
 6. Pick a screen or window under **Source** and click **Start streaming**.
 
@@ -42,11 +95,23 @@ Pick the look under **Colours**: **Green (4 shades)** (default), **Full colour
 
 ## How it works
 
-- **Capture**: Windows Desktop Duplication grabs the screen from the GPU in
-  about a millisecond, only when something changed, and works with Windows HDR
-  on: frames are taken in 16-bit float, shrunk on the GPU and converted to
-  normal (SDR) colours. A check against a normal screen grab at each start keeps
-  the colours right; it falls back to GDI capture when needed.
+- **Capture** (`wincap.py` on Windows, `unixcap.py` on macOS and Linux X11,
+  `waylandcap.py` on Linux Wayland):
+  - **Windows**: Desktop Duplication grabs the screen from the GPU in about a
+    millisecond, only when something changed, and works with Windows HDR on:
+    frames are taken in 16-bit float, shrunk on the GPU and converted to normal
+    (SDR) colours. A check against a normal screen grab at each start keeps the
+    colours right; it falls back to GDI capture when needed.
+  - **macOS and Linux (X11)**: [mss](https://github.com/BoboTB/python-mss)
+    grabs the screen or a window's area; windows are listed through Quartz
+    (macOS) or the X11 window manager (Linux).
+  - **Linux (Wayland)** (`waylandcap.py`): the XDG desktop portal's screen
+    sharing hands over a PipeWire stream, which a GStreamer helper turns into
+    frames. Set `PIPSTREAM_CAPTURE=x11` to use X11 capture instead (it only
+    sees XWayland programs).
+  - **Capture window directly** (covered windows) is available on Windows and
+    macOS (on Wayland, shared windows are always captured whole); **Fast
+    capture** is Windows-only.
 - **Compression**: only what changed is sent. Green is run-length encoded; full
   colour is sent as small colour differences or as 2x2 blocks from a palette
   the app rebuilds every frame (vector quantisation), with blocks it can't match
@@ -76,14 +141,20 @@ for every setting and what to expect for speed.
   a `logs` folder and copies the summary to the clipboard, handy for bug
   reports.
 
-While the app is open, the computer will not go to sleep or turn its screen off.
+While the app is open, the computer will not go to sleep or turn its screen
+off. macOS does this with `caffeinate` and Linux with `systemd-inhibit` where
+available; some Linux desktops may still blank the screen.
 
-## Building the exe
+## Building
+
+Build on the system you are building for, with PyInstaller:
 
 ```sh
 pip install -r requirements.txt pyinstaller
-build_exe.bat
+build_exe.bat        # Windows: dist\PipStream.exe
+./build.sh           # macOS: dist/PipStream.app, Linux: dist/PipStream
 ```
 
-This writes `dist\PipStream.exe`, a single file with Python and every package
-inside it. Attach it to a GitHub release to publish it.
+Each is a single app with Python and every package inside it. Attach them to a
+GitHub release to publish them. The macOS app is unsigned: the first time,
+right-click it and choose **Open**.

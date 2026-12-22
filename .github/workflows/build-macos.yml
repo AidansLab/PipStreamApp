@@ -1,0 +1,67 @@
+# Builds PipStream.app on real Macs (PyInstaller can't cross-compile), for
+# Apple Silicon and Intel separately, checks the macOS capture code, starts
+# the app once, and uploads a zip of each. Runs when app code is pushed to
+# any branch, on tags like v2.2.0, and from the Actions tab (Run workflow).
+name: Build macOS app
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+    branches: ["**"]
+    paths:
+      - "*.py"
+      - "requirements.txt"
+      - "build.sh"
+      - "pipstream.ico"
+      - ".github/**"
+
+jobs:
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15         # Apple Silicon
+            arch: arm64
+          - runner: macos-15-intel   # Intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # python.org's installer includes Tk (tkinter), which the app's window
+      # needs; it is a universal build that runs natively on both chips.
+      - name: Install Python 3.12 (python.org, with Tk)
+        run: |
+          curl -fsSLO https://www.python.org/ftp/python/3.12.8/python-3.12.8-macos11.pkg
+          sudo installer -pkg python-3.12.8-macos11.pkg -target /
+          echo "/Library/Frameworks/Python.framework/Versions/3.12/bin" >> "$GITHUB_PATH"
+
+      - name: Install packages
+        run: |
+          python3 -c "import platform, sys, tkinter; print(sys.version.split()[0], 'Tk', tkinter.TkVersion, platform.machine())"
+          python3 -m pip install --disable-pip-version-check -r requirements.txt pyinstaller
+
+      - name: Check the macOS capture code
+        run: python3 .github/ci/check_macos.py
+
+      - name: Build PipStream.app
+        run: sh ./build.sh
+
+      - name: Start the app once
+        run: |
+          ./dist/PipStream.app/Contents/MacOS/PipStream > app.log 2>&1 &
+          PID=$!
+          sleep 15
+          cat app.log
+          if kill -0 $PID; then echo "app running after 15 s"; kill $PID; else echo "app exited"; exit 1; fi
+
+      # ditto keeps the .app's symlinks and permissions (a plain zip doesn't).
+      - name: Zip
+        run: ditto -c -k --keepParent dist/PipStream.app PipStream-macos-${{ matrix.arch }}.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PipStream-macos-${{ matrix.arch }}
+          path: PipStream-macos-${{ matrix.arch }}.zip

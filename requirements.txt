@@ -1,4 +1,13 @@
 pyserial
 numpy
 pillow
-dxcam
+# Windows: fast capture (Desktop Duplication, see fastcap.py)
+dxcam; sys_platform == "win32"
+# macOS and Linux: screen capture
+mss; sys_platform != "win32"
+# macOS: window list and window capture
+pyobjc-framework-Quartz; sys_platform == "darwin"
+# Linux: window list (X11)
+python-xlib; sys_platform == "linux"
+# Linux: Wayland screen sharing portal (D-Bus)
+jeepney; sys_platform == "linux"
